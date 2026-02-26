@@ -156,6 +156,7 @@ class PetTracerTracker(CoordinatorEntity, TrackerEntity):
         """Return device specific attributes."""
         data = self.check_details
         last_pos = data.get("lastPos", {})
+        details = data.get("details", {})
         
         attrs = {
             "battery_voltage": data.get("bat"),
@@ -171,4 +172,12 @@ class PetTracerTracker(CoordinatorEntity, TrackerEntity):
             "gps_accuracy": last_pos.get("acc") or last_pos.get("horiPrec"),
             "satellites": last_pos.get("sat"),
         }
+        
+        if "color" in details:
+            try:
+                hex_color = f"#{int(details['color']):06X}"
+                attrs["theme_color"] = hex_color
+            except (ValueError, TypeError):
+                pass
+                
         return attrs
