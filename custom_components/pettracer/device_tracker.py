@@ -61,12 +61,13 @@ class PetTracerTracker(CoordinatorEntity, TrackerEntity):
             model = "GPS Collar"
             name = details.get("name") or default_name
 
+        sw_version = self.check_details.get("sw")
         return DeviceInfo(
             identifiers={(DOMAIN, str(self._dev_id))},
-            name=name,
+            name=str(name),
             manufacturer="PetTracer",
             model=model,
-            sw_version=self.check_details.get("sw"),
+            sw_version=str(sw_version) if sw_version is not None else None,
             configuration_url="https://portal.pettracer.com/",
         )
 
@@ -106,35 +107,6 @@ class PetTracerTracker(CoordinatorEntity, TrackerEntity):
              val = last_pos.get("posLong")
              
         return float(val) if val is not None else None
-
-    @property
-    def battery_level(self) -> int | None:
-        """Return the battery level of the device."""
-        # 'bat' seems to be in mV (e.g., 4141).
-        val = self.check_details.get("bat")
-        if val is not None:
-            try:
-                mv = int(val)
-                e = max(3000, min(mv, 4150))
-                
-                t = 0
-                if e >= 4000:
-                    t = (e - 4000) / 150 * 17 + 83
-                elif e >= 3900:
-                    t = (e - 3900) / 100 * 16 + 67
-                elif e >= 3840:
-                    t = (e - 3840) / 60 * 17 + 50
-                elif e >= 3760:
-                    t = (e - 3760) / 80 * 16 + 34
-                elif e >= 3600:
-                    t = (e - 3600) / 160 * 17 + 17
-                else:
-                    t = 0
-                
-                return round(t)
-            except (ValueError, TypeError):
-                pass
-        return None
 
     @property
     def source_type(self) -> str:

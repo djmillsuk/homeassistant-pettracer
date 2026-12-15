@@ -56,6 +56,8 @@ A custom component for Home Assistant to integrate the PetTracer GPS cat trackin
 ### Websocket Connection
 This integration establishes a secure WebSocket connection to the PetTracer servers. This allows Home Assistant to receive updates immediately when your pet's collar reports new data, without waiting for the next polling interval. This is particularly useful for automation triggers based on zone entry/exit or mode changes.
 
+The REST API uses `portal.pettracer.com`, while the WebSocket connects to `pt.pettracer.com`. Both use Home Assistant's managed HTTP session and normal TLS certificate verification, but the hosts can have different certificate chains. If only the WebSocket reports a certificate verification error, check the certificate chain served by `pt.pettracer.com` and the trusted CA certificates in the Home Assistant environment. A missing intermediate certificate must be fixed by the server operator. REST polling remains available while the WebSocket retries with capped backoff.
+
 <img width="1007" height="971" alt="image" src="https://github.com/user-attachments/assets/e94e6c7d-611a-4048-a597-93600a48d01e" />
 <img width="499" height="776" alt="image" src="https://github.com/user-attachments/assets/65077dee-e708-4056-ab2c-d4ac503ca655" />
 <img width="993" height="843" alt="image" src="https://github.com/user-attachments/assets/210e3a50-029f-474e-8d64-477b25de2e2a" />

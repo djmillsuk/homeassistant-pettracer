@@ -55,12 +55,13 @@ class PetTracerModeSelect(CoordinatorEntity, SelectEntity):
         """Return the device info."""
         details = self.coordinator.data.get(self._dev_id, {}).get("details", {})
         name = details.get("name") or f"Pet {self._dev_id}"
+        sw_version = self.coordinator.data.get(self._dev_id, {}).get("sw")
         return DeviceInfo(
             identifiers={(DOMAIN, str(self._dev_id))},
-            name=name,
+            name=str(name),
             manufacturer="PetTracer",
             model="GPS Collar",
-            sw_version=self.coordinator.data.get(self._dev_id, {}).get("sw"),
+            sw_version=str(sw_version) if sw_version is not None else None,
             configuration_url="https://portal.pettracer.com/",
         )
 

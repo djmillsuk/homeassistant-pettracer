@@ -11,8 +11,13 @@ from typing import Callable, Any
 
 import aiohttp
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger("custom_components.pettracer")
+_INITIAL_RECONNECT_DELAY = 10
+_MAX_RECONNECT_DELAY = 300
+_ERROR_LOG_INTERVAL = 300
+_STABLE_CONNECTION_TIME = 60
 
 class StompClient:
     """STOMP over SockJS client."""
@@ -76,7 +81,10 @@ class StompClient:
     async def _connect_loop(self) -> None:
         """Maintain the WebSocket connection."""
         _LOGGER.debug("Entering _connect_loop")
+        reconnect_delay = _INITIAL_RECONNECT_DELAY
+        last_error_log = None
         while self._running:
+            connected_at = None
             try:
                 session_id = self._generate_session_id()
                 server_id = self._generate_server_id()
@@ -84,36 +92,45 @@ class StompClient:
                 # Format: {base_url}/{server_id}/{session_id}/websocket
                 url = f"{self.ws_url}/{server_id}/{session_id}/websocket?access_token={self.access_token}"
 
-                _LOGGER.info("Connecting to WebSocket: %s", url)
+                _LOGGER.debug("Connecting to WebSocket: %s", self.ws_url)
                 
-                async with aiohttp.ClientSession() as session:
-                    async with session.ws_connect(url, heartbeat=30) as ws:
-                        self._ws = ws
-                        self._connected = True
-                        _LOGGER.info("WebSocket connected")
+                session = async_get_clientsession(self.hass)
+                async with session.ws_connect(url, heartbeat=30) as ws:
+                    self._ws = ws
+                    self._connected = True
+                    connected_at = time.monotonic()
+                    _LOGGER.info("WebSocket connected")
 
-                        # Handle messages
-                        async for msg in ws:
-                            if not self._running:
-                                _LOGGER.debug("Unhandled message received after stop signal, ignoring")
-                                break
+                    # Handle messages
+                    async for msg in ws:
+                        if not self._running:
+                            _LOGGER.debug("Unhandled message received after stop signal, ignoring")
+                            break
 
-                            if msg.type == aiohttp.WSMsgType.TEXT:
-                                await self._handle_message(msg.data)
-                            elif msg.type == aiohttp.WSMsgType.ERROR:
-                                _LOGGER.error("WebSocket error: %s", msg.data)
-                                break
-                            elif msg.type == aiohttp.WSMsgType.CLOSED:
-                                _LOGGER.debug("CLOSED message received")
-                                break
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._handle_message(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.ERROR:
+                            raise ConnectionError(f"WebSocket error: {msg.data}")
+                        elif msg.type == aiohttp.WSMsgType.CLOSED:
+                            _LOGGER.debug("CLOSED message received")
+                            break
 
             except Exception as err:
-                _LOGGER.error("WebSocket connection error: %s", err)
+                now = time.monotonic()
+                if last_error_log is None or now - last_error_log >= _ERROR_LOG_INTERVAL:
+                    _LOGGER.error("WebSocket connection error: %s", err)
+                    last_error_log = now
+            finally:
+                self._connected = False
+                self._ws = None
 
-            self._connected = False
+            if connected_at is not None and time.monotonic() - connected_at >= _STABLE_CONNECTION_TIME:
+                reconnect_delay = _INITIAL_RECONNECT_DELAY
+                last_error_log = None
             if self._running:
-                _LOGGER.debug("Reconnecting WebSocket in 10 seconds...")
-                await asyncio.sleep(10)
+                _LOGGER.debug("Reconnecting WebSocket in %s seconds", reconnect_delay)
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, _MAX_RECONNECT_DELAY)
 
     async def _handle_message(self, data: str) -> None:
         """Handle incoming WebSocket message."""
