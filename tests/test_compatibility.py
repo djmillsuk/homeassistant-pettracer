@@ -3,11 +3,13 @@
 import asyncio
 import importlib.util
 import logging
+import ssl
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import aiohttp
 import pytest
 
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "pettracer"
@@ -80,6 +82,151 @@ def test_device_info_normalizes_api_fields(modules, module_name, class_name, fir
 
 def test_tracker_does_not_override_battery_level(modules):
     assert "battery_level" not in modules.device_tracker.PetTracerTracker.__dict__
+
+
+@pytest.mark.parametrize("port", ["", ":443"])
+def test_websocket_certificate_fallback_is_reused(modules, monkeypatch, caplog, port):
+    stomp = modules.stomp_client
+    delays = []
+
+    class WebSocket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    class CertificateFailure:
+        async def __aenter__(self):
+            raise aiohttp.ClientConnectorCertificateError(
+                SimpleNamespace(host="pt.pettracer.com", port=443, is_ssl=True),
+                ssl.SSLCertVerificationError("incomplete chain"),
+            )
+
+        async def __aexit__(self, *args):
+            pass
+
+    session = SimpleNamespace(ws_connect=Mock(side_effect=[CertificateFailure(), WebSocket(), WebSocket()]))
+    hass = object()
+    monkeypatch.setattr(stomp, "async_get_clientsession", Mock(return_value=session))
+    client = stomp.StompClient(hass, f"wss://pt.pettracer.com{port}/sc", "token", [], lambda data: None)
+    monkeypatch.setattr(client, "_generate_server_id", lambda: "123")
+    monkeypatch.setattr(client, "_generate_session_id", lambda: "abcdefgh")
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 2:
+            client._running = False
+
+    monkeypatch.setattr(stomp.asyncio, "sleep", sleep)
+    client._running = True
+    with caplog.at_level(logging.INFO, logger="custom_components.pettracer"):
+        asyncio.run(client._connect_loop())
+
+    path = "/sc/123/abcdefgh/websocket?access_token=token"
+    assert session.ws_connect.call_args_list == [
+        ((f"wss://pt.pettracer.com{port}" + path,), {"heartbeat": 30}),
+        ((f"wss://portal.pettracer.com{port}" + path,), {"heartbeat": 30, "headers": {"Host": "pt.pettracer.com"}}),
+        ((f"wss://portal.pettracer.com{port}" + path,), {"heartbeat": 30, "headers": {"Host": "pt.pettracer.com"}}),
+    ]
+    assert delays == [10, 20]
+    assert len([record for record in caplog.records if "fallback" in record.message.lower()]) == 1
+
+
+def test_websocket_direct_connection_has_no_host_override(modules, monkeypatch):
+    stomp = modules.stomp_client
+    client = stomp.StompClient(object(), "wss://pt.pettracer.com/sc", "token", [], lambda data: None)
+
+    class WebSocket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            client._running = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    session = SimpleNamespace(ws_connect=Mock(return_value=WebSocket()))
+    monkeypatch.setattr(stomp, "async_get_clientsession", Mock(return_value=session))
+    client._running = True
+    asyncio.run(client._connect_loop())
+
+    session.ws_connect.assert_called_once()
+    assert session.ws_connect.call_args.args[0].startswith("wss://pt.pettracer.com/sc/")
+    assert session.ws_connect.call_args.kwargs == {"heartbeat": 30}
+
+
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("down"), TimeoutError("timeout")])
+@pytest.mark.parametrize("host", ["pt.pettracer.com", "other.example"])
+def test_websocket_non_certificate_errors_do_not_fallback(modules, monkeypatch, error, host):
+    stomp = modules.stomp_client
+    delays = []
+    session = SimpleNamespace(ws_connect=Mock(side_effect=error))
+    monkeypatch.setattr(stomp, "async_get_clientsession", Mock(return_value=session))
+    client = stomp.StompClient(object(), f"wss://{host}/sc", "token", [], lambda data: None)
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 7:
+            client._running = False
+
+    monkeypatch.setattr(stomp.asyncio, "sleep", sleep)
+    client._running = True
+    asyncio.run(client._connect_loop())
+
+    assert delays == [10, 20, 40, 80, 160, 300, 300]
+    assert all(call.args[0].startswith(f"wss://{host}/sc/") for call in session.ws_connect.call_args_list)
+    assert all(call.kwargs == {"heartbeat": 30} for call in session.ws_connect.call_args_list)
+
+
+@pytest.mark.parametrize("host", ["pt.pettracer.com", "other.example"])
+def test_websocket_certificate_failure_respects_host_and_backoff(modules, monkeypatch, caplog, host):
+    stomp = modules.stomp_client
+    delays = []
+    certificate_error = aiohttp.ClientConnectorCertificateError(
+        SimpleNamespace(host=host, port=443, is_ssl=True),
+        ssl.SSLCertVerificationError("incomplete chain"),
+    )
+    session = SimpleNamespace(ws_connect=Mock(side_effect=[certificate_error] + [
+        aiohttp.ClientConnectionError("down") for _ in range(7)
+    ]))
+    monkeypatch.setattr(stomp, "async_get_clientsession", Mock(return_value=session))
+    client = stomp.StompClient(object(), f"wss://{host}/sc", "token", [], lambda data: None)
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 7:
+            client._running = False
+
+    monkeypatch.setattr(stomp.asyncio, "sleep", sleep)
+    client._running = True
+    with caplog.at_level(logging.ERROR, logger="custom_components.pettracer"):
+        asyncio.run(client._connect_loop())
+
+    assert delays == [10, 20, 40, 80, 160, 300, 300]
+    calls = session.ws_connect.call_args_list
+    assert calls[0].args[0].startswith(f"wss://{host}/sc/")
+    assert calls[0].kwargs == {"heartbeat": 30}
+    if host == "pt.pettracer.com":
+        assert len(calls) == 8
+        assert all(call.args[0].startswith("wss://portal.pettracer.com/sc/") for call in calls[1:])
+        assert all(call.kwargs == {"heartbeat": 30, "headers": {"Host": host}} for call in calls[1:])
+        assert "WebSocket connection error: down" in caplog.text
+    else:
+        assert len(calls) == 7
+        assert all(call.args[0].startswith(f"wss://{host}/sc/") for call in calls)
+        assert all(call.kwargs == {"heartbeat": 30} for call in calls)
+        assert "WebSocket connection error:" in caplog.text
 
 
 def test_websocket_backoff_uses_managed_session_and_throttles_logs(modules, monkeypatch, caplog):

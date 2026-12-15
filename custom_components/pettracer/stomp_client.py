@@ -7,7 +7,10 @@ import logging
 import random
 import string
 import time
-from typing import Callable, Any
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -39,6 +42,7 @@ class StompClient:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._running = False
         self._connected = False
+        self._use_sni_fallback = False
         self._reconnect_task: asyncio.Task | None = None
 
     def update_token(self, access_token: str) -> None:
@@ -95,7 +99,26 @@ class StompClient:
                 _LOGGER.debug("Connecting to WebSocket: %s", self.ws_url)
                 
                 session = async_get_clientsession(self.hass)
-                async with session.ws_connect(url, heartbeat=30) as ws:
+                async with AsyncExitStack() as stack:
+                    parts = urlsplit(url)
+                    if not self._use_sni_fallback or parts.hostname != "pt.pettracer.com":
+                        try:
+                            ws = await stack.enter_async_context(session.ws_connect(url, heartbeat=30))
+                        except aiohttp.ClientConnectorCertificateError:
+                            if parts.hostname != "pt.pettracer.com":
+                                raise
+                            self._use_sni_fallback = True
+                            _LOGGER.warning("WebSocket certificate verification failed; activating portal SNI fallback")
+
+                    if self._use_sni_fallback and parts.hostname == "pt.pettracer.com":
+                        userinfo, at_sign, host_port = parts.netloc.rpartition("@")
+                        _, colon, port = host_port.partition(":")
+                        netloc = f"{userinfo}{at_sign}portal.pettracer.com{colon}{port}"
+                        fallback_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+                        ws = await stack.enter_async_context(session.ws_connect(
+                            fallback_url, heartbeat=30, headers={"Host": "pt.pettracer.com"}
+                        ))
+
                     self._ws = ws
                     self._connected = True
                     connected_at = time.monotonic()
